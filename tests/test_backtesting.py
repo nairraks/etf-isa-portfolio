@@ -1,10 +1,14 @@
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
 from etf_utils.backtesting import (
     Backtester,
+    combine_investengine_statements,
     dynamic_portfolio_return,
     parse_investengine_statement,
+    parse_trading212_statement,
     period_metrics_table,
     rebase_cumret,
     rolling_avg_pairwise_corr,
@@ -371,6 +375,36 @@ def test_rebase_cumret_empty_when_anchor_after_end():
     assert out.empty
 
 
+def test_parse_trading212_statement(tmp_path):
+    pdf_path = Path("data/investment_statements/T212_Activity-Statement-2026-04-06-2026-07-24.pdf")
+    if not pdf_path.exists():
+        pytest.skip("T212 PDF statement fixture missing")
+
+    df = parse_trading212_statement(pdf_path)
+    assert not df.empty
+    assert "ticker" in df.columns
+    assert "signed_qty" in df.columns
+    assert "signed_value" in df.columns
+    assert (df["broker"] == "Trading212").all()
+    assert set(df["ticker"].unique()).issubset({"CRUD", "AIGA", "COPA", "WSIL", "SLVP", "BRNG"})
+
+
+def test_combine_statements_csv_and_pdf():
+    stmt_dir = Path("data/investment_statements")
+    csv25 = stmt_dir / "RebalancingTrades2025.csv"
+    csv26 = stmt_dir / "RebalancingTrades2026.csv"
+    pdf = stmt_dir / "T212_Activity-Statement-2026-04-06-2026-07-24.pdf"
+
+    if not (csv25.exists() and csv26.exists() and pdf.exists()):
+        pytest.skip("Statement fixtures missing")
+
+    combined = combine_investengine_statements(csv25, csv26, pdf)
+    assert len(combined) > 400
+    brokers = combined["broker"].unique()
+    assert "Trading212" in brokers
+    assert "InvestEngine" in brokers
+
+
 if __name__ == "__main__":
     test_twr_chaining()
     test_buy_and_hold()
@@ -379,3 +413,4 @@ if __name__ == "__main__":
     test_blended_benchmark_rebalanced_50_50_hand_computed()
     test_blended_benchmark_methods_diverge_on_volatile_paths()
     test_blended_benchmark_three_asset_hand_computed()
+

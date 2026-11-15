@@ -1,9 +1,11 @@
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pypdf
 
 from .config import DATA_CONFIG
 
@@ -37,15 +39,28 @@ def parse_investengine_statement(
     if isin_map is None:
         isin_map = load_isin_ticker_map()
 
-    raw = pd.read_csv(
-        path,
-        skiprows=2,
-        header=None,
-        names=[
-            "security", "type", "quantity", "price", "value",
-            "trade_datetime", "settlement_date", "broker",
-        ],
-    )
+    try:
+        raw = pd.read_csv(
+            path,
+            skiprows=2,
+            header=None,
+            names=[
+                "security", "type", "quantity", "price", "value",
+                "trade_datetime", "settlement_date", "broker",
+            ],
+            encoding="utf-8-sig",
+        )
+    except (UnicodeDecodeError, Exception):
+        raw = pd.read_csv(
+            path,
+            skiprows=2,
+            header=None,
+            names=[
+                "security", "type", "quantity", "price", "value",
+                "trade_datetime", "settlement_date", "broker",
+            ],
+            encoding="cp1252",
+        )
 
     raw["isin"] = raw["security"].str.extract(r"ISIN\s+([A-Z]{2}[A-Z0-9]{10})")
     raw["ticker"] = raw["isin"].map(isin_map)
@@ -63,17 +78,80 @@ def parse_investengine_statement(
         raw[col] = pd.to_numeric(raw[col], errors="coerce")
 
     trades = raw.dropna(subset=["ticker", "trade_date"]).copy()
+    trades["broker"] = trades["broker"].astype(str).replace({"None": "InvestEngine", "nan": "InvestEngine"}).fillna("InvestEngine")
     sign = trades["type"].str.strip().eq("Buy").map({True: 1, False: -1})
     trades["signed_qty"] = trades["quantity"] * sign
     trades["signed_value"] = trades["value"] * sign
     return trades
 
 
+def parse_trading212_statement(
+    path: str | Path,
+    isin_map: dict[str, str] | None = None,
+) -> pd.DataFrame:
+    """Parse a Trading212 PDF activity statement into a trades DataFrame.
+
+    Extracts executed trades from the PDF using pypdf and maps ISINs to bare
+    tickers.
+
+    Returns a DataFrame with columns matching InvestEngine statement output:
+    ``security, type, quantity, price, value, trade_datetime, settlement_date,
+    broker, isin, ticker, trade_date, signed_qty, signed_value``.
+    """
+    if isin_map is None:
+        isin_map = load_isin_ticker_map()
+
+    path = Path(path)
+    if not path.exists():
+        return pd.DataFrame()
+
+    reader = pypdf.PdfReader(path)
+    rows = []
+    trade_pattern = re.compile(
+        r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+([A-Z0-9]+)\s+([A-Z0-9]{12})\s+(\d+)\s+(Buy|Sell)\s+([\d.]+).*?([£\d,.-]+)$"
+    )
+
+    for page in reader.pages:
+        text = page.extract_text()
+        for line in text.split("\n"):
+            line_s = line.strip()
+            m = trade_pattern.search(line_s)
+            if m:
+                dt_str, inst, isin, _order_id, side, qty_str, val_gbp_str = m.groups()
+                val_gbp = float(val_gbp_str.replace("£", "").replace(",", ""))
+                qty = float(qty_str)
+                ticker = isin_map.get(isin, inst)
+                px = val_gbp / qty if qty else 0.0
+                sign = 1 if side == "Buy" else -1
+                dt = pd.to_datetime(dt_str)
+
+                rows.append({
+                    "security": inst,
+                    "type": side,
+                    "quantity": qty,
+                    "price": px,
+                    "value": val_gbp,
+                    "trade_datetime": dt.strftime("%d/%m/%y %H:%M:%S"),
+                    "settlement_date": None,
+                    "broker": "Trading212",
+                    "isin": isin,
+                    "ticker": ticker,
+                    "trade_date": dt.normalize(),
+                    "signed_qty": qty * sign,
+                    "signed_value": val_gbp * sign,
+                })
+
+    if not rows:
+        return pd.DataFrame()
+
+    return pd.DataFrame(rows)
+
+
 def combine_investengine_statements(
     *paths: str | Path,
     isin_map: dict[str, str] | None = None,
 ) -> pd.DataFrame:
-    """Parse and combine multiple InvestEngine statement CSVs.
+    """Parse and combine multiple trading statement CSVs/PDFs (InvestEngine & Trading212).
 
     Trades that appear in more than one statement (overlapping date
     ranges) are deduplicated using ``(trade_datetime, ticker, type,
@@ -82,10 +160,10 @@ def combine_investengine_statements(
     Parameters
     ----------
     *paths : str | Path
-        One or more CSV file paths.  Non-existent paths are silently
-        skipped.
+        One or more statement file paths (.csv or .pdf). Non-existent paths
+        are silently skipped.
     isin_map : dict, optional
-        ISIN→ticker mapping; forwarded to ``parse_investengine_statement``.
+        ISIN→ticker mapping; forwarded to statement parsers.
 
     Returns
     -------
@@ -96,7 +174,10 @@ def combine_investengine_statements(
     for p in paths:
         p = Path(p)
         if p.exists():
-            frames.append(parse_investengine_statement(p, isin_map))
+            if p.suffix.lower() == ".pdf":
+                frames.append(parse_trading212_statement(p, isin_map))
+            else:
+                frames.append(parse_investengine_statement(p, isin_map))
 
     if not frames:
         return pd.DataFrame()
