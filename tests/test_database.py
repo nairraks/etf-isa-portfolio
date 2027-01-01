@@ -6,20 +6,30 @@ import pytest
 import etf_utils.database as db_module
 from etf_utils.database import (
     PortfolioLockedError,
+    append_chat_message,
+    create_chat_session,
+    delete_chat_session,
+    get_chat_messages,
     init_db,
+    list_chat_sessions,
+    list_feed_posts,
     list_portfolio_versions,
     load_benchmark_etfs,
     load_portfolio,
     load_raw_etf_data,
     load_rebalancing_trades,
     load_screened_etfs,
+    load_snapshot,
     lock_portfolio,
+    publish_feed_post,
     save_benchmark_etfs,
     save_portfolio,
     save_raw_etf_data,
     save_rebalancing_trades,
     save_screened_etfs,
+    save_snapshot,
     seed_2025_portfolio,
+    update_feed_post,
 )
 
 
@@ -279,3 +289,80 @@ def test_seed_2025_no_csv_prints_warning(capsys, monkeypatch, tmp_path):
     seed_2025_portfolio()
     captured = capsys.readouterr()
     assert "Warning" in captured.out
+
+
+# ---------------------------------------------------------------------------
+# analysis_snapshots & feed_posts
+# ---------------------------------------------------------------------------
+
+def test_save_and_load_snapshot():
+    sid = save_snapshot(
+        portfolio_year=2025,
+        analysis_type="volatility_risk",
+        a2ui_surface={"surfaceId": "s1", "components": []},
+        question_prompt="What was my 2025 volatility?",
+        metrics_summary={"annualized_vol": 0.112, "sharpe": 1.34},
+    )
+    loaded = load_snapshot(sid)
+    assert loaded is not None
+    assert loaded["portfolio_year"] == 2025
+    assert loaded["analysis_type"] == "volatility_risk"
+    assert loaded["a2ui_surface"]["surfaceId"] == "s1"
+    assert loaded["metrics_summary"]["sharpe"] == 1.34
+    assert load_snapshot("missing-id") is None
+
+
+def test_publish_list_and_update_feed_post():
+    sid1 = save_snapshot(2025, "performance", {"surfaceId": "s1"})
+    sid2 = save_snapshot(2025, "volatility_risk", {"surfaceId": "s2"})
+
+    pid1 = publish_feed_post(sid1, "FY25 Return Review", "Strong equity run", tags=["2025", "twr"])
+    pid2 = publish_feed_post(sid2, "FY25 Risk Check", "Low bond vol", tags=["volatility"], is_pinned=True)
+
+    posts = list_feed_posts()
+    assert len(posts) == 2
+    assert posts[0]["post_id"] == pid2  # pinned comes first
+    assert posts[0]["is_pinned"] is True
+    assert posts[1]["tags"] == ["2025", "twr"]
+
+    # Filter by tag
+    assert len(list_feed_posts(tag="volatility")) == 1
+    assert len(list_feed_posts(analysis_type="performance")) == 1
+
+    # Archive pid1
+    assert update_feed_post(pid1, is_archived=True, title="Updated Title") is True
+    assert len(list_feed_posts()) == 1
+    assert len(list_feed_posts(include_archived=True)) == 2
+
+
+# ---------------------------------------------------------------------------
+# chat_sessions & chat_messages
+# ---------------------------------------------------------------------------
+
+def test_chat_session_and_message_history():
+    sess = create_chat_session(title="FY26 Risk Q&A", portfolio_year=2026)
+    sid = sess["session_id"]
+
+    append_chat_message(sid, "user", "What was my volatility?", portfolio_year=2026)
+    append_chat_message(
+        sid,
+        "assistant",
+        "9.34% annualized.",
+        tool_calls=["get_portfolio_performance_and_risk"],
+        a2ui_surface={"surfaceId": "s-chat-1"},
+        portfolio_year=2026,
+    )
+
+    sessions = list_chat_sessions()
+    assert len(sessions) == 1
+    assert sessions[0]["message_count"] == 2
+
+    msgs = get_chat_messages(sid)
+    assert len(msgs) == 2
+    assert msgs[0]["role"] == "user"
+    assert msgs[1]["tool_calls"] == ["get_portfolio_performance_and_risk"]
+    assert msgs[1]["a2ui_surface"]["surfaceId"] == "s-chat-1"
+
+    assert delete_chat_session(sid) is True
+    assert list_chat_sessions() == []
+    assert get_chat_messages(sid) == []

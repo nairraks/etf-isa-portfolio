@@ -49,6 +49,14 @@ def sample_portfolio_df():
     )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_duckdb_market_cache(tmp_path, monkeypatch):
+    """Isolate DuckDB market cache per test so unit tests never read/pollute data/market_cache.duckdb."""
+    import etf_utils.market_cache as mc
+
+    monkeypatch.setattr(mc, "MARKET_CACHE_PATH", tmp_path / "test_market_cache.duckdb")
+
+
 @pytest.fixture
 def tmp_data_dir(tmp_path):
     """Create a temporary directory structure mirroring data/{raw,intermediate,output,config}."""

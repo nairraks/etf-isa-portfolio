@@ -2,6 +2,7 @@
 
 import datetime
 import json
+import time
 import warnings
 
 import pandas as pd
@@ -110,40 +111,33 @@ class DataProvider:
                 return filtered
             return cached
 
-        # --- FRED API HANDLING ---
+        # --- FRED API HANDLING (DuckDB cached) ---
         if symbol.upper().startswith("FRED:"):
-            from pathlib import Path
-            
-            series_id = symbol.split(":")[1]
-            cache_dir = Path("data/intermediate")
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            cache_file = cache_dir / f"fred_cache_{series_id}.csv"
-            
-            if cache_file.exists():
-                print(f"Loading {symbol} from local FRED cache: {cache_file}")
-                df = pd.read_csv(cache_file, index_col=0, parse_dates=True)
-                result = df[["close"]]
+            from .market_cache import load_price_series, save_price_series
+
+            cached_fred = load_price_series(symbol, source="fred")
+            if not cached_fred.empty:
+                result = cached_fred
             else:
+                series_id = symbol.split(":")[1]
                 print(f"Fetching {symbol} from FRED (API call)...")
                 url = f"https://api.stlouisfed.org/fred/series/observations?series_id={series_id}&api_key={FRED_API_KEY}&file_type=json"
                 resp = requests.get(url, timeout=30)
                 resp.raise_for_status()
                 data = resp.json()
                 observations = data.get("observations", [])
-                
+
                 if not observations:
                     raise ValueError(f"No FRED data for {symbol!r}. Check API key and series ID.")
-                
+
                 df = pd.DataFrame(observations)
-                df['date'] = pd.to_datetime(df['date'])
-                df['value'] = pd.to_numeric(df['value'], errors='coerce')
+                df["date"] = pd.to_datetime(df["date"])
+                df["value"] = pd.to_numeric(df["value"], errors="coerce")
                 df = df.rename(columns={"value": "close"})
                 df = df.set_index("date").sort_index()
                 result = df[["close"]].dropna()
-                
-                result.to_csv(cache_file)
-                print(f"Saved {symbol} to local cache: {cache_file}")
-                
+                save_price_series(symbol, result, source="fred")
+
             self._price_cache[cache_key] = result
             if start_date:
                 result = result[result.index >= pd.to_datetime(start_date)]
@@ -172,8 +166,21 @@ class DataProvider:
 
         up_sym = symbol.upper()
         if up_sym in AV_COMMODITY_FUNCTIONS:
+            from .market_cache import load_price_series, save_price_series
+
+            duck_cmd = load_price_series(up_sym, source="alphavantage")
+            if not duck_cmd.empty:
+                self._price_cache[cache_key] = duck_cmd
+                result = duck_cmd
+                if start_date:
+                    result = result[result.index >= pd.to_datetime(start_date)]
+                if end_date:
+                    result = result[result.index <= pd.to_datetime(end_date)]
+                return result
+
             func = AV_COMMODITY_FUNCTIONS[up_sym]
             print(f"Fetching commodity {up_sym} from AlphaVantage via {func}...")
+            time.sleep(1.2)  # Respect AlphaVantage free-tier 1 req/sec burst limit
             params = {"function": func, "interval": "monthly", "apikey": ALPHAVANTAGE_API_KEY}
             if func == "GOLD_SILVER_HISTORY":
                 params["symbol"] = up_sym
@@ -195,6 +202,7 @@ class DataProvider:
             df["close"] = pd.to_numeric(df["close"], errors='coerce')
             df = df.set_index("date").sort_index()
             result = df[["close"]].dropna()
+            save_price_series(up_sym, result, source="alphavantage")
             
             self._price_cache[cache_key] = result
             if start_date:
@@ -203,25 +211,22 @@ class DataProvider:
                 result = result[result.index <= pd.to_datetime(end_date)]
             return result
 
+        from .market_cache import load_price_series, sanitize_price_spikes, save_price_series
+
+        # Check DuckDB market cache for the active provider first
+        # (when DATA_PROVIDER=alphavantage, check 'alphavantage' cache so we don't shadow it with yfinance)
+        duck_cached = load_price_series(symbol, source=self.provider)
+        if not duck_cached.empty:
+            self._price_cache[cache_key] = duck_cached
+            result = duck_cached
+            if start_date:
+                result = result[result.index >= pd.to_datetime(start_date)]
+            if end_date:
+                result = result[result.index <= pd.to_datetime(end_date)]
+            return result
+
         FALLBACK_TICKERS = ["IMIB"]
         if self.provider == "yfinance" and symbol in FALLBACK_TICKERS:
-            from pathlib import Path
-
-            cache_dir = Path("data/intermediate")
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            cache_file = cache_dir / f"av_cache_adj_{symbol}.csv"
-
-            if cache_file.exists():
-                print(f"Loading {symbol} from local AlphaVantage cache: {cache_file}")
-                df = pd.read_csv(cache_file, index_col=0, parse_dates=True)
-                result = df[["close"]]
-                self._price_cache[cache_key] = result
-                if start_date:
-                    result = result[result.index >= pd.to_datetime(start_date)]
-                if end_date:
-                    result = result[result.index <= pd.to_datetime(end_date)]
-                return result
-
             print(f"Fetching {symbol} from AlphaVantage (API call)...")
             av_sym = _normalize_symbol(symbol, "alphavantage")
             params = {
@@ -243,8 +248,7 @@ class DataProvider:
             df = df.rename(columns={"5. adjusted close": "close"})
             result = df[["close"]]
             result = self._normalize_pence_to_pounds(result, av_sym)
-            result.to_csv(cache_file)
-            print(f"Saved {symbol} to local cache: {cache_file}")
+            save_price_series(symbol, result, source="alphavantage")
             self._price_cache[cache_key] = result
             if start_date:
                 result = result[result.index >= pd.to_datetime(start_date)]
@@ -311,6 +315,7 @@ class DataProvider:
                 # Normalise GBX (pence) to GBP (pounds) for LSE tickers.
                 result = self._normalize_pence_to_pounds(result, sym)
                 if not start_date and not end_date:
+                    save_price_series(symbol, sanitize_price_spikes(result), source="yfinance")
                     self._price_cache[cache_key] = result
                 return result
             except Exception as e:
@@ -320,7 +325,7 @@ class DataProvider:
                     stacklevel=2,
                 )
 
-        # AlphaVantage fallback
+        # AlphaVantage fallback (or primary when DATA_PROVIDER=alphavantage)
         sym_av = _normalize_symbol(symbol, "alphavantage")
         params = {
             "function": "TIME_SERIES_DAILY_ADJUSTED",
@@ -332,6 +337,33 @@ class DataProvider:
         resp.raise_for_status()
         data = resp.json().get("Time Series (Daily)", {})
         if not data:
+            # If AlphaVantage was primary and returned empty (e.g. free tier), fall back to yfinance
+            if self.provider == "alphavantage":
+                try:
+                    sym_yf = _normalize_symbol(symbol, "yfinance")
+                    yf_df = yf.download(sym_yf, period="max", progress=False, auto_adjust=True)
+                    if yf_df.empty and sym_yf != symbol:
+                        yf_df = yf.download(symbol, period="max", progress=False, auto_adjust=True)
+                        sym_yf = symbol
+                    if not yf_df.empty:
+                        close = yf_df["Close"]
+                        if hasattr(close, "columns"):
+                            close = close.iloc[:, 0]
+                        full_result = close.to_frame(name="close")
+                        full_result.index = pd.to_datetime(full_result.index)
+                        if full_result.index.tz is not None:
+                            full_result.index = full_result.index.tz_localize(None)
+                        full_result = self._normalize_pence_to_pounds(full_result.sort_index(), sym_yf)
+                        save_price_series(symbol, sanitize_price_spikes(full_result), source="yfinance")
+                        self._price_cache[cache_key] = full_result
+                        res = full_result
+                        if start_date:
+                            res = res[res.index >= pd.to_datetime(start_date)]
+                        if end_date:
+                            res = res[res.index <= pd.to_datetime(end_date)]
+                        return res
+                except Exception:
+                    pass
             raise ValueError(
                 f"No AlphaVantage data for {sym_av!r}. Check API key and symbol."
             )
@@ -341,6 +373,7 @@ class DataProvider:
         df = df.rename(columns={"5. adjusted close": "close"})
         full_result = df[["close"]]
         full_result = self._normalize_pence_to_pounds(full_result, sym_av)
+        save_price_series(symbol, full_result, source="alphavantage")
         self._price_cache[cache_key] = full_result
 
         result = full_result

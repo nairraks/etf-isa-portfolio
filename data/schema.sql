@@ -204,3 +204,56 @@ CREATE TABLE rebalancing_trades (
     signed_qty       REAL,    -- +qty for Buy, -qty for Sell
     signed_value     REAL     -- +value for Buy, -value for Sell
 );
+
+-- ---------------------------------------------------------------------------
+-- TABLE: analysis_snapshots
+-- Purpose: Immutable A2UI analysis snapshots captured from Analyst Chat.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS analysis_snapshots (
+    snapshot_id          TEXT PRIMARY KEY,
+    created_at           TEXT NOT NULL,
+    portfolio_year       INTEGER NOT NULL,
+    question_prompt      TEXT NOT NULL DEFAULT '',
+    analysis_type        TEXT NOT NULL,
+    a2ui_surface_json    TEXT NOT NULL,
+    metrics_summary_json TEXT NOT NULL DEFAULT '{}'
+);
+
+-- ---------------------------------------------------------------------------
+-- TABLE: feed_posts
+-- Purpose: Published investment ideas & analysis snapshots on Dashboard Feed.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS feed_posts (
+    post_id         TEXT PRIMARY KEY,
+    snapshot_id     TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    thesis_markdown TEXT NOT NULL DEFAULT '',
+    tags_json       TEXT NOT NULL DEFAULT '[]',
+    is_pinned       INTEGER NOT NULL DEFAULT 0,
+    is_archived     INTEGER NOT NULL DEFAULT 0,
+    published_at    TEXT NOT NULL,
+    FOREIGN KEY (snapshot_id) REFERENCES analysis_snapshots(snapshot_id)
+);
+
+-- ---------------------------------------------------------------------------
+-- TABLES: chat_sessions & chat_messages
+-- Purpose: Persistent Analyst Chat threads & A2UI responses (SQLite OLTP).
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS chat_sessions (
+    session_id     TEXT PRIMARY KEY,
+    title          TEXT NOT NULL,
+    portfolio_year INTEGER NOT NULL DEFAULT 2026,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    message_id        TEXT PRIMARY KEY,
+    session_id        TEXT NOT NULL,
+    role              TEXT NOT NULL,
+    content           TEXT NOT NULL,
+    tool_calls_json   TEXT NOT NULL DEFAULT '[]',
+    a2ui_surface_json TEXT,
+    created_at        TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES chat_sessions(session_id)
+);

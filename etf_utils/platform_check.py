@@ -12,7 +12,7 @@ from .database import (
     load_investengine_instruments
 )
 
-_INVESTENGINE_URL = "https://investengine.com/api/v0.31/public/securities/"
+_INVESTENGINE_URL = "https://investengine.com/api/v0.34/public/securities/"
 _TRADING212_URL = "https://live.trading212.com/api/v0/equity/metadata/instruments"
 
 # In-memory caches to avoid repeated DB reads in a single session
